@@ -1,0 +1,1 @@
+ALTER TABLE public.io_status ADD COLUMN IF NOT EXISTS x4_reset_button boolean NOT NULL DEFAULT false;

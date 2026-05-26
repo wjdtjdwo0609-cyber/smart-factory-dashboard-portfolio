@@ -1,0 +1,5 @@
+pymcprotocol>=0.3.0
+supabase>=2.0.0
+python-dotenv>=1.0.0
+asyncua>=1.1.0         # OPC UA 서버 (Factory I/O 연동용)
+PySide6>=6.5.0         # 트레이/메뉴바 GUI 래퍼 (tray_app.py)

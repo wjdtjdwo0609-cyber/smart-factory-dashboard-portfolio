@@ -1,0 +1,6 @@
+ALTER TABLE public.io_status
+ADD COLUMN IF NOT EXISTS x0_status boolean NOT NULL DEFAULT false,
+ADD COLUMN IF NOT EXISTS x1_status boolean NOT NULL DEFAULT false,
+ADD COLUMN IF NOT EXISTS x4_status boolean NOT NULL DEFAULT false;
+
+ALTER TABLE public.io_status REPLICA IDENTITY FULL;

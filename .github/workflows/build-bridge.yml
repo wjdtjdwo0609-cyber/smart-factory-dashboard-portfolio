@@ -1,0 +1,227 @@
+name: Build Bridge GUI (macOS + Windows)
+
+# 트리거:
+#  - 브랜치 push/PR: 테스트용 Artifacts 만 생성 (90일 후 만료)
+#  - 태그 push (v*): 추가로 GitHub Releases 페이지에 zip 첨부 → 영구 배포용
+#  - 수동 실행: Actions 탭 → "Run workflow"
+on:
+  push:
+    branches: [main, "claude/**"]
+    tags: ["v*"]
+    paths:
+      - "plc_bridge/**"
+      - ".github/workflows/build-bridge.yml"
+  pull_request:
+    paths:
+      - "plc_bridge/**"
+      - ".github/workflows/build-bridge.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write  # Releases 생성 시 필요
+
+jobs:
+  build:
+    name: Build on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: plc_bridge
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: plc_bridge/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build with PyInstaller
+        run: pyinstaller tray_app.spec --noconfirm --clean
+
+      - name: List dist (debug)
+        if: always()
+        shell: bash
+        run: ls -la dist/ || true
+
+      # ── macOS: 깨진 PyInstaller 서명 제거 후 재-서명 + helper 동봉 ──
+      # PyInstaller 의 ad-hoc 사인이 ditto 압축/해제 경로에서 깨져 "손상되어
+      # 열 수 없습니다" 경고가 뜬다. 완전 언사인드 상태로 두고 사용자가 최초 1회
+      # quarantine 만 제거하도록 helper 를 함께 제공.
+      - name: Prepare .app for distribution (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cd dist
+          APP="정공MES브릿지.app"
+          echo "--- PyInstaller 가 남긴 서명 확인 ---"
+          codesign -dv "$APP" 2>&1 || true
+
+          echo "--- 깨진 서명을 완전 제거 (내부 _CodeSignature 포함) ---"
+          find "$APP" -name "_CodeSignature" -type d -exec rm -rf {} + 2>/dev/null || true
+          # 메인 실행파일은 외부에서 재서명 시도
+          codesign --remove-signature "$APP/Contents/MacOS/정공MES브릿지" 2>&1 || true
+
+          echo "--- 가능하면 새 ad-hoc 서명 시도 (runner macOS 는 보통 성공) ---"
+          codesign --force --deep --sign - "$APP" 2>&1 || echo "(ad-hoc 서명 실패 — 언사인드로 배포)"
+          codesign --verify --strict "$APP" 2>&1 || echo "(검증 실패 — 상관 없음, helper 가 처리함)"
+
+          echo "--- 첫 실행 helper 생성 ---"
+          cat > "처음에_이걸_먼저_실행.command" <<'HELPER'
+          #!/bin/bash
+          # macOS 가 다운로드 파일에 붙이는 quarantine 속성을 제거해
+          # "손상되어 열 수 없습니다" 경고를 우회합니다.
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          APP="$DIR/정공MES브릿지.app"
+          if [ ! -d "$APP" ]; then
+              echo "[에러] $APP 을 찾지 못했습니다. 이 .command 파일이 .app 과 같은 폴더에 있어야 합니다."
+              read -p "Enter 를 눌러 종료…"
+              exit 1
+          fi
+          echo "[INFO] quarantine 속성 제거 중…"
+          xattr -cr "$APP"
+          echo "[INFO] 앱 실행…"
+          open "$APP"
+          echo "[완료] 앞으로는 바로 더블클릭해도 열립니다."
+          sleep 2
+          HELPER
+          chmod +x "처음에_이걸_먼저_실행.command"
+
+          echo "--- zip 으로 묶기 (.app + helper 동봉, symlink 보존 -y) ---"
+          rm -f SmartFactoryMES-macOS.zip
+          # zip -y 는 심볼릭 링크 보존 (Frameworks 안에 있음), -q 는 조용히, -r 재귀
+          zip -yqr SmartFactoryMES-macOS.zip "정공MES브릿지.app" "처음에_이걸_먼저_실행.command"
+          ls -la
+
+      - name: Upload macOS artifact
+        # Artifact 스토리지 절약: 태그 빌드 / main / 수동 실행 시에만 업로드.
+        # claude/** 등 작업 브랜치 push 에서는 빌드만 검증하고 업로드 생략.
+        if: |
+          runner.os == 'macOS' && (
+            startsWith(github.ref, 'refs/tags/v') ||
+            github.ref == 'refs/heads/main' ||
+            github.event_name == 'workflow_dispatch'
+          )
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartFactoryMES-macOS
+          path: plc_bridge/dist/SmartFactoryMES-macOS.zip
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 90 || 7 }}
+          if-no-files-found: error
+
+      # ── Windows: exe + _internal 을 "정공MES브릿지" 폴더로 그대로 업로드 ──
+      # upload-artifact 가 자동으로 zip 으로 묶는데, 결과는 파일들이
+      # 아카이브 루트에 평평하게 나옴. 사용자가 풀었을 때 exe 가 보기 좋은
+      # 상위 폴더에 들어있도록 폴더째 업로드한다.
+      - name: Upload Windows artifact
+        # Artifact 스토리지 절약: 태그 빌드 / main / 수동 실행 시에만 업로드.
+        if: |
+          runner.os == 'Windows' && (
+            startsWith(github.ref, 'refs/tags/v') ||
+            github.ref == 'refs/heads/main' ||
+            github.event_name == 'workflow_dispatch'
+          )
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartFactoryMES-Windows
+          # 상위 폴더를 포함하도록 dist 자체를 올리고 정공MES브릿지 경로만 선택
+          path: plc_bridge/dist/정공MES브릿지
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 90 || 7 }}
+          if-no-files-found: error
+
+  # ══ 태그(v*) 푸시 시 — GitHub Releases 에 바이너리 자동 첨부 ══
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: SmartFactoryMES-macOS
+          path: release-assets
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: SmartFactoryMES-Windows
+          # upload-artifact 가 폴더의 내용을 풀어서 올리므로, 다시 정공MES브릿지/ 로 감쌈
+          path: release-assets/정공MES브릿지
+
+      - name: Zip Windows folder
+        run: |
+          cd release-assets
+          zip -qr SmartFactoryMES-Windows.zip "정공MES브릿지/"
+          rm -rf "정공MES브릿지"
+          ls -la
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/SmartFactoryMES-macOS.zip
+            release-assets/SmartFactoryMES-Windows.zip
+          body: |
+            ## 정공 MES 브릿지 — ${{ github.ref_name }}
+
+            ### 📥 다운로드 + 실행
+
+            **🍎 macOS**
+            1. `SmartFactoryMES-macOS.zip` 다운로드 → 압축 풀기
+            2. **"처음에_이걸_먼저_실행.command" 를 먼저 더블클릭** (quarantine 경고 우회)
+               - 이후엔 `정공MES브릿지.app` 을 직접 더블클릭해도 됩니다
+               - 수동 방식: 터미널에서 `xattr -cr "/경로/정공MES브릿지.app"`
+            3. 메뉴바 우측 상단에 상태 LED 아이콘 노출
+
+            **🪟 Windows**
+            1. `SmartFactoryMES-Windows.zip` 다운로드 → 압축 풀기
+            2. `정공MES브릿지\정공MES브릿지.exe` 더블클릭
+               - SmartScreen 경고 → "추가 정보" → "실행"
+            3. 시스템 트레이에 상태 LED 아이콘 노출
+
+            ### 🔧 첫 설정
+            - 트레이 아이콘 클릭 → **⚙️ 설정 편집** → PLC 연결 탭
+            - PLC 시리즈(Q/L/iQ-L/iQ-R), IP/Port, 통신 방식 입력
+            - **🔌 PLC 연결 테스트** 로 접속 확인
+
+            ### ℹ️ 참고
+            - 앱이 서명돼있지 않아 macOS/Windows 가 경고를 띄우는 것은 정상입니다 (악성 앱 아님)
+            - 설정/연결 가이드 전체: [plc_bridge/BUILD.md](../blob/${{ github.ref_name }}/plc_bridge/BUILD.md)
+          draft: false
+          prerelease: false
+
+  # ══ 빌드 결과 요약 ══
+  summary:
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summary
+        run: |
+          echo "## 빌드 결과" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "🏷 **태그 빌드** — Releases 페이지에 자동 업로드됩니다." >> $GITHUB_STEP_SUMMARY
+            echo "https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "Actions 페이지 하단의 **Artifacts** 섹션에서 다운로드:" >> $GITHUB_STEP_SUMMARY
+            echo "- \`SmartFactoryMES-macOS\` — .app 번들 (zip). 압축 해제 후 실행." >> $GITHUB_STEP_SUMMARY
+            echo "- \`SmartFactoryMES-Windows\` — 폴더 전체 (zip). 압축 해제 후 \`정공MES브릿지.exe\` 실행." >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "정식 배포 원하면: \`git tag v0.1.0 && git push --tags\` → Releases 자동 생성." >> $GITHUB_STEP_SUMMARY
+          fi
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "실행 전 같은 폴더에 \`.env\` 파일 배치 필수. (없으면 앱이 설정창을 띄움)" >> $GITHUB_STEP_SUMMARY

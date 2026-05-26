@@ -1,0 +1,3 @@
+ALTER TABLE public.io_status
+  ADD COLUMN IF NOT EXISTS x0_start_button BOOLEAN NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS x1_stop_button  BOOLEAN NOT NULL DEFAULT false;
